@@ -14,7 +14,6 @@ from scipy.spatial import cKDTree
 from datetime import datetime, timedelta
 import imageio
 
-
 def load_pointshy_unsoutput(pathnameshy):
 
     # Load nos and ous datasets
@@ -49,33 +48,35 @@ output_frames_dir = "salinity_frames" # setup for frame export
 os.makedirs(output_frames_dir, exist_ok=True)
 frame_counter = 0
 
-#######################    Z-start reconstruction     ################
-nlev = len(levels)
-zstar = np.zeros((ntime, nnodes, nlev))
+EXPERIMENT_START_TIME = np.datetime64('2022-06-01T13:00:00') # starting time of your entire experiment
 
-#  Initialize t=0 z-levels
-for i in range(nnodes):
-    H = depth_at_node[i]
-    zstar[0, i, :] = levels
-    zstar[0, i, :] = np.minimum(zstar[0, i, :], H)
+zstar = np.full((ntime, nnodes, nlev), np.nan)
+for tt in range(ntime):
+   
+    is_true_start = (df_nos.time.values[tt] == EXPERIMENT_START_TIME)   # Check if the current time step is the real start of the whole experiment
 
-# zstar for t >= 1 
-for tt in range(1, ntime):
     for i in range(nnodes):
         H = depth_at_node[i]
-        eta_t = eta[tt, i]
-        # surface
-        zstar[tt, i, 0] = -eta_t
-        for j in range(1, nlev):
-            # detect dry layer
-            if sal[tt, i, j] <= 0:
-                zstar[tt, i, j:] = H
-                break
-            dz0 = levels[j] - levels[j-1]
-            # interior stretching
-            zstar[tt, i, j] = zstar[tt, i, j-1] + ((H + eta_t)/H) * dz0
-        # ensure bottom = bathymetry
-        zstar[tt, i, :] = np.minimum(zstar[tt, i, :], H)
+        
+        if is_true_start:
+            #### ONLY initialize to levels at the very beginning of the experiment
+            if i == 0:
+                print(f"Initializing zstar at TRUE START: tt={tt}, time={df_nos.time.values[tt]}")
+            ####
+
+            zstar[tt, i, :] = levels
+            zstar[tt, i, :] = np.minimum(zstar[tt, i, :], H)
+        else:
+            # Otherwise use SHYFEM z* stretching for all other time
+            eta_t = eta[tt, i]
+            zstar[tt, i, 0] = -eta_t
+            for j in range(1, nlev):
+                if sal[tt, i, j] <= 0:
+                    zstar[tt, i, j:] = H
+                    break
+                dz0 = levels[j] - levels[j-1]
+                zstar[tt, i, j] = zstar[tt, i, j-1] + ((H + eta_t)/H) * dz0
+            zstar[tt, i, :] = np.minimum(zstar[tt, i, :], H)
 
 start_day = datetime(2022, 7, 20)
 end_day   = datetime(2022, 7, 28)
@@ -103,10 +104,12 @@ while current_day <= end_day:
         lon2, lat2 = df_ETICO.loc[i,   ['Longitude', 'Latitude']]
         _, _, d = geod.inv(lon1, lat1, lon2, lat2)
         distances.append(distances[-1] + d)
-    df_ETICO['Distance_m'] = distances
-    order = np.argsort(df_ETICO['Distance_m'].values) # Order transect
+    df_ETICO['Distance_km'] = distances
+    df_ETICO['Distance_km'] = np.array(distances) / 1000.0
+
+    order = np.argsort(df_ETICO['Distance_km'].values) # Order transect
     nodes_transect = df_ETICO['node'].values[order]
-    dist_transect  = np.array(df_ETICO['Distance_m'].values)[order]
+    dist_transect  = np.array(df_ETICO['Distance_km'].values)[order]
 
     etico_depths   = df_ETICO['Depth'].values[order] ## ETICO as bottom
     depth_transect = depth_at_node[nodes_transect]
@@ -117,8 +120,12 @@ while current_day <= end_day:
         sal_hour = sal_day.isel(time=h).values # extract hourly salinity
         sal_section = sal_hour[nodes_transect, :].T   # (level, node)        
         depth_mask = levels[:, None] > etico_depths_clipped[None, :] # mask salinity below ETICO depth
+        depth_mask[0, :] = False # protect surface layer from masking
         S_plot_masked = np.where(depth_mask, np.nan, sal_section)
-        z_hour = zstar[sal_day.time.to_index().get_loc(times[h]), nodes_transect, :].T # hourly z-star
+        
+        # Use the global index from df_nos to ensure z-star coordinates are aligned for the whole chunk
+        global_tt = df_nos.time.to_index().get_loc(times[h])
+        z_hour = zstar[global_tt, nodes_transect, :].T # hourly z-star
         
         valid = np.isfinite(z_hour) # validity mask
         Z_plot = np.where(valid, z_hour, np.nan)
@@ -133,6 +140,7 @@ while current_day <= end_day:
         S_clean = S_plot_clip[:, valid_cols]
 
         bottom_mask = levels[:, None] > etico_depths_clipped[valid_cols][None, :] # mask salinity below ETICO depth
+        bottom_mask[0, :] = False # protect surface layer
         S_clean = np.where(bottom_mask, np.nan, S_clean)
         
         X = np.tile(dist_transect_clean, (Z_clean.shape[0], 1)) # build X grid
@@ -143,6 +151,8 @@ while current_day <= end_day:
         c.set_clim(vmin=0, vmax=35)
         SALINITY_LEVELS = [0, 0.5, 1, 2, 4, 6, 8, 10, 12, 15, 20, 25, 30, 35]
         cs = ax.contour(X, Z_clean, S_clean, levels=SALINITY_LEVELS, colors='black', linewidths=0.8)
+        ax.set_xlim(dist_transect_clean.min(), dist_transect_clean.max())
+
         ax.clabel(cs, inline=True, fontsize=10)
 
         Y_MIN = 0     # surface
@@ -165,10 +175,10 @@ while current_day <= end_day:
         ax.set_yticks(ytick_positions)
         ax.set_yticklabels(ytick_labels)
 
-        ax.axvline(x=36600, color='red', linewidth=5, linestyle='--') # vertical line on max swi
-        ax.text(36600, ax.get_ylim()[0], "36.6 km", color='blue', fontsize=18, fontweight='bold', ha='center', va='bottom')
+        ax.axvline(x=36.6, color='red', linewidth=5, linestyle='--') # vertical line on max swi
+        ax.text(36.6, ax.get_ylim()[0], "36.6 km", color='blue', fontsize=18, fontweight='bold', ha='center', va='bottom')
         ax.invert_xaxis()
-        ax.set_xlabel("DISTANCE (m)", fontsize=16, fontweight='bold')
+        ax.set_xlabel("DISTANCE (km)", fontsize=16, fontweight='bold')
         ax.set_ylabel("DEPTH (m)", fontsize=16, fontweight='bold')
 
         ax.tick_params(axis='both', labelsize=14) # bold tick labels
@@ -195,3 +205,4 @@ with imageio.get_writer(output_video, fps=1) as writer:
         img = imageio.imread(os.path.join(frames_dir, f))
         writer.append_data(img)
 print("Video saved:", output_video)
+
